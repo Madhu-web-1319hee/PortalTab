@@ -27,8 +27,10 @@ Technologies Used
 - requestAnimationFrame
 
 link 
+GitHub Repository
 
- https://madhu-web-1319hee.github.io/PortalTab/
+ Live demo
+  https://madhu-web-1319hee.github.io/PortalTab/
 
 How to Use
 
