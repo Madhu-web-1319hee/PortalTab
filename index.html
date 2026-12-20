@@ -1,0 +1,551 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>PortalTab - Cross Window Physics</title>
+
+<style>
+* { box-sizing: border-box; }
+
+body {
+  margin: 0;
+  font-family: Arial, sans-serif;
+  background: #101827;
+  color: white;
+  overflow: hidden;
+}
+
+header {
+  padding: 15px;
+  background: #19253a;
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  border-bottom: 1px solid #33435e;
+}
+
+h1 {
+  margin: 0;
+  font-size: 21px;
+  color: #7c9cff;
+}
+
+button {
+  background: #5865e9;
+  border: 0;
+  color: white;
+  padding: 11px 15px;
+  border-radius: 8px;
+  font-weight: bold;
+  cursor: pointer;
+}
+
+button:hover { opacity: .85; }
+
+main {
+  padding: 16px;
+}
+
+.info {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  margin-bottom: 14px;
+}
+
+.status {
+  background: #202e45;
+  padding: 10px 13px;
+  border-radius: 8px;
+  font-size: 13px;
+}
+
+.green { color: #54e6a5; }
+.red { color: #ff7777; }
+
+#stage {
+  width: 100%;
+  height: calc(100vh - 190px);
+  min-height: 280px;
+  border: 2px solid #526b9c;
+  border-radius: 12px;
+  background:
+    radial-gradient(circle, #263854 1px, transparent 1px);
+  background-size: 25px 25px;
+  position: relative;
+  overflow: hidden;
+  touch-action: none;
+}
+
+canvas {
+  width: 100%;
+  height: 100%;
+  display: block;
+}
+
+.instructions {
+  color: #aebbd0;
+  font-size: 13px;
+  line-height: 1.6;
+  margin-top: 12px;
+}
+
+.edge {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  width: 5px;
+  pointer-events: none;
+  opacity: .35;
+}
+
+#leftEdge {
+  left: 0;
+  background: #00e6a0;
+}
+
+#rightEdge {
+  right: 0;
+  background: #00e6a0;
+}
+
+.edge.active {
+  opacity: 1;
+  box-shadow: 0 0 18px 6px #00e6a0;
+}
+
+@media(max-width:500px) {
+  h1 { font-size: 17px; }
+  main { padding: 10px; }
+}
+</style>
+</head>
+
+<body>
+
+<header>
+  <h1>🌀 PortalTab</h1>
+  <button id="resetButton">↻ Reset / Spawn Ball</button>
+</header>
+
+<main>
+
+<div class="info">
+  <div class="status">Window ID: <strong id="windowId">Loading...</strong></div>
+  <div class="status">Peer: <strong id="peerStatus" class="red">Searching...</strong></div>
+  <div class="status">Physics: <strong class="green">Active</strong></div>
+</div>
+
+<div id="stage">
+  <div id="leftEdge" class="edge"></div>
+  <div id="rightEdge" class="edge"></div>
+  <canvas id="canvas"></canvas>
+</div>
+
+<div class="instructions">
+  • Open this same URL in two separate browser windows.
+  <br>
+  • Place the windows side by side.
+  <br>
+  • Click and drag inside the board, then release to launch the ball.
+  <br>
+  • The ball transfers through a shared horizontal edge when the other window is detected.
+</div>
+
+</main>
+
+<script>
+const canvas = document.getElementById("canvas");
+const ctx = canvas.getContext("2d");
+const stage = document.getElementById("stage");
+
+const windowId = crypto.randomUUID();
+document.getElementById("windowId").textContent =
+  windowId.slice(0, 8);
+
+const peerStatus = document.getElementById("peerStatus");
+const leftEdge = document.getElementById("leftEdge");
+const rightEdge = document.getElementById("rightEdge");
+
+const channel = new BroadcastChannel("portal-tab-physics");
+
+let peers = new Map();
+let lastHeartbeat = Date.now();
+let lastFrame = performance.now();
+let lastBroadcast = 0;
+let frame = 0;
+let ball = null;
+let pointerStart = null;
+let dragging = false;
+let running = true;
+let receivedTransfer = false;
+
+const RADIUS = 13;
+const GRAVITY = 0.15;
+const BOUNCE = 0.88;
+const MAX_SPEED = 1400;
+
+let width = 0;
+let height = 0;
+
+function resizeCanvas() {
+  const rect = stage.getBoundingClientRect();
+  const dpr = window.devicePixelRatio || 1;
+
+  width = rect.width;
+  height = rect.height;
+
+  canvas.width = Math.round(width * dpr);
+  canvas.height = Math.round(height * dpr);
+
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+
+  if (ball) {
+    ball.x = Math.max(RADIUS, Math.min(width - RADIUS, ball.x));
+    ball.y = Math.max(RADIUS, Math.min(height - RADIUS, ball.y));
+  }
+}
+
+resizeCanvas();
+window.addEventListener("resize", resizeCanvas);
+
+function getBounds() {
+  const chromeOffsetY = window.outerHeight - window.innerHeight;
+
+  return {
+    id: windowId,
+    x: window.screenX,
+    y: window.screenY + chromeOffsetY,
+    width: window.innerWidth,
+    height: window.innerHeight,
+    timestamp: Date.now()
+  };
+}
+
+function publishBounds() {
+  channel.postMessage({
+    type: "heartbeat",
+    bounds: getBounds()
+  });
+}
+
+function findPeer() {
+  const now = Date.now();
+
+  for (const [id, peer] of peers) {
+    if (now - peer.timestamp > 1800) {
+      peers.delete(id);
+    }
+  }
+
+  const bounds = getBounds();
+
+  const candidates = [...peers.values()].filter(peer => {
+    const overlapTop = Math.max(bounds.y, peer.y);
+    const overlapBottom = Math.min(
+      bounds.y + bounds.height,
+      peer.y + peer.height
+    );
+
+    return overlapBottom > overlapTop;
+  });
+
+  candidates.sort((a, b) => {
+    const distanceA = Math.abs(
+      a.x - (bounds.x + bounds.width)
+    );
+    const distanceB = Math.abs(
+      b.x - (bounds.x + bounds.width)
+    );
+
+    return distanceA - distanceB;
+  });
+
+  return candidates.find(peer => {
+    const gap = peer.x - (bounds.x + bounds.width);
+    return Math.abs(gap) < 80;
+  }) || candidates.find(peer => {
+    const gap = bounds.x - (peer.x + peer.width);
+    return Math.abs(gap) < 80;
+  }) || null;
+}
+
+function updateStatus() {
+  const peer = findPeer();
+
+  if (peer) {
+    peerStatus.textContent = "Connected";
+    peerStatus.className = "green";
+
+    const bounds = getBounds();
+
+    const isRight = peer.x >= bounds.x + bounds.width - 80;
+    const isLeft = peer.x + peer.width <= bounds.x + 80;
+
+    rightEdge.classList.toggle("active", isRight);
+    leftEdge.classList.toggle("active", isLeft);
+  } else {
+    peerStatus.textContent = "Waiting for second window";
+    peerStatus.className = "red";
+    leftEdge.classList.remove("active");
+    rightEdge.classList.remove("active");
+  }
+}
+
+channel.onmessage = event => {
+  const data = event.data;
+
+  if (!data || data.id === windowId) return;
+
+  if (data.type === "heartbeat" && data.bounds) {
+    peers.set(data.bounds.id, {
+      ...data.bounds,
+      timestamp: Date.now()
+    });
+
+    updateStatus();
+  }
+
+  if (data.type === "ball-transfer") {
+    if (!data.ball || !data.ball.transferId) return;
+
+    // Ignore duplicate transfer messages.
+    if (receivedTransfer === data.ball.transferId) return;
+
+    receivedTransfer = data.ball.transferId;
+
+    const globalY = data.ball.globalY;
+    const bounds = getBounds();
+
+    ball = {
+      x: data.direction === "right" ? RADIUS + 3 : width - RADIUS - 3,
+      y: globalY - bounds.y,
+      vx: data.ball.vx,
+      vy: data.ball.vy,
+      transferCooldown: 30
+    };
+
+    ball.y = Math.max(
+      RADIUS,
+      Math.min(height - RADIUS, ball.y)
+    );
+  }
+};
+
+function spawnBall() {
+  ball = {
+    x: width / 2,
+    y: height / 2,
+    vx: 180,
+    vy: -100,
+    transferCooldown: 0
+  };
+}
+
+spawnBall();
+
+document.getElementById("resetButton").addEventListener("click", () => {
+  spawnBall();
+});
+
+// Pointer launch and flick
+canvas.addEventListener("pointerdown", event => {
+  const rect = canvas.getBoundingClientRect();
+
+  pointerStart = {
+    x: event.clientX - rect.left,
+    y: event.clientY - rect.top,
+    time: performance.now()
+  };
+
+  dragging = true;
+  canvas.setPointerCapture(event.pointerId);
+});
+
+canvas.addEventListener("pointerup", event => {
+  if (!dragging || !pointerStart) return;
+
+  const rect = canvas.getBoundingClientRect();
+
+  const endX = event.clientX - rect.left;
+  const endY = event.clientY - rect.top;
+
+  const duration = Math.max(
+    0.05,
+    (performance.now() - pointerStart.time) / 1000
+  );
+
+  const speed = Math.min(
+    MAX_SPEED,
+    2.5 / duration
+  );
+
+  ball = {
+    x: pointerStart.x,
+    y: pointerStart.y,
+    vx: Math.max(-MAX_SPEED, Math.min(MAX_SPEED,
+      (endX - pointerStart.x) * speed)),
+    vy: Math.max(-MAX_SPEED, Math.min(MAX_SPEED,
+      (endY - pointerStart.y) * speed)),
+    transferCooldown: 0
+  };
+
+  dragging = false;
+  pointerStart = null;
+});
+
+canvas.addEventListener("pointercancel", () => {
+  dragging = false;
+  pointerStart = null;
+});
+
+function transferBall(direction) {
+  if (!ball) return false;
+
+  const peer = findPeer();
+  if (!peer) return false;
+
+  const bounds = getBounds();
+
+  const globalY = bounds.y + ball.y;
+
+  const overlapTop = Math.max(bounds.y, peer.y);
+  const overlapBottom = Math.min(
+    bounds.y + bounds.height,
+    peer.y + peer.height
+  );
+
+  if (globalY < overlapTop || globalY > overlapBottom) {
+    return false;
+  }
+
+  channel.postMessage({
+    type: "ball-transfer",
+    id: windowId,
+    direction,
+    ball: {
+      transferId: crypto.randomUUID(),
+      globalY,
+      vx: ball.vx,
+      vy: ball.vy
+    }
+  });
+
+  ball = null;
+  return true;
+}
+
+function update(delta) {
+  if (!ball) return;
+
+  if (ball.transferCooldown > 0) {
+    ball.transferCooldown--;
+  }
+
+  ball.vy += GRAVITY * delta * 60;
+
+  ball.x += ball.vx * delta;
+  ball.y += ball.vy * delta;
+
+  // Vertical walls bounce.
+  if (ball.y - RADIUS < 0) {
+    ball.y = RADIUS;
+    ball.vy = Math.abs(ball.vy) * BOUNCE;
+  }
+
+  if (ball.y + RADIUS > height) {
+    ball.y = height - RADIUS;
+    ball.vy = -Math.abs(ball.vy) * BOUNCE;
+  }
+
+  // Horizontal portal transfer.
+  if (ball.transferCooldown <= 0) {
+    if (ball.x > width - RADIUS) {
+      if (!transferBall("right")) {
+        ball.x = width - RADIUS;
+        ball.vx = -Math.abs(ball.vx) * BOUNCE;
+      }
+      return;
+    }
+
+    if (ball.x < RADIUS) {
+      if (!transferBall("left")) {
+        ball.x = RADIUS;
+        ball.vx = Math.abs(ball.vx) * BOUNCE;
+      }
+      return;
+    }
+  } else {
+    ball.x = Math.max(RADIUS, Math.min(width - RADIUS, ball.x));
+  }
+}
+
+function draw() {
+  ctx.clearRect(0, 0, width, height);
+
+  if (!ball) {
+    ctx.fillStyle = "#9cabc5";
+    ctx.font = "16px Arial";
+    ctx.textAlign = "center";
+    ctx.fillText(
+      "Ball transferred. Waiting for incoming ball...",
+      width / 2,
+      height / 2
+    );
+    return;
+  }
+
+  ctx.beginPath();
+  ctx.arc(ball.x, ball.y, RADIUS, 0, Math.PI * 2);
+
+  const gradient = ctx.createRadialGradient(
+    ball.x - 5, ball.y - 5, 2,
+    ball.x, ball.y, RADIUS
+  );
+
+  gradient.addColorStop(0, "#ffffff");
+  gradient.addColorStop(0.3, "#70d7ff");
+  gradient.addColorStop(1, "#5865e9");
+
+  ctx.fillStyle = gradient;
+  ctx.shadowBlur = 18;
+  ctx.shadowColor = "#5d86ff";
+  ctx.fill();
+  ctx.shadowBlur = 0;
+}
+
+function animate(now) {
+  if (!running) return;
+
+  const delta = Math.min((now - lastFrame) / 1000, 0.04);
+  lastFrame = now;
+
+  update(delta);
+  draw();
+
+  if (now - lastBroadcast > 500) {
+    publishBounds();
+    lastBroadcast = now;
+    updateStatus();
+  }
+
+  requestAnimationFrame(animate);
+}
+
+requestAnimationFrame(animate);
+
+window.addEventListener("beforeunload", () => {
+  running = false;
+  channel.postMessage({
+    type: "goodbye",
+    id: windowId
+  });
+  channel.close();
+});
+
+</script>
+</body>
+</html>
